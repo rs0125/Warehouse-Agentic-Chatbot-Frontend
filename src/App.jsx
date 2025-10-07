@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { getSessionId } from './utils/sessionId.js';
-import { streamChatResponse } from './services/chatService.js';
+import { startConversation, sendChatMessage, healthCheck } from './services/chatService.js';
 import { ThinkingLog } from './components/ThinkingLog.jsx';
 import { WarehouseCard } from './components/WarehouseCard.jsx';
 import { TypingIndicator } from './components/TypingIndicator.jsx';
@@ -14,10 +14,40 @@ function App() {
   const [isThinkingLogVisible, setIsThinkingLogVisible] = useState(false);
   const [userInput, setUserInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [context, setContext] = useState({
+    current_stage: 'area_size',
+    area: null,
+    size_constraint: null,
+    land_type_preference: null,
+    specific_requirements: [],
+    conversation_history: [],
+  });
   const chatEndRef = useRef(null);
   const thinkingLogTriggerRef = useRef(null);
   const isInternalResponse = useRef(false); // 1. Ref to track internal messages
 
+  // Initialize conversation on mount only
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        console.log('Calling /start...');
+        const start = await startConversation();
+        console.log('Received from /start:', start);
+        if (!mounted) return;
+        if (start.message) {
+          setMessages([{ role: 'assistant', content: start.message }]);
+        }
+        if (start.context) setContext(start.context);
+      } catch (err) {
+        console.warn('Failed to initialize conversation:', err);
+        setMessages([{ role: 'assistant', content: 'Welcome! (Offline mode) You can start by typing your requirements.' }]);
+      }
+    })();
+    return () => { mounted = false; };
+  }, []); // Empty dependency array - run only once on mount
+
+  // Auto-scroll when messages change
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
@@ -37,87 +67,42 @@ function App() {
   const handleSendMessage = async (e) => {
     e.preventDefault();
     if (!userInput.trim() || isLoading) return;
-
     const newUserMessage = { role: 'user', content: userInput };
     setMessages(prev => [...prev, newUserMessage]);
     setUserInput('');
     setIsLoading(true);
     setThinkingSteps([]);
-    isInternalResponse.current = false; // 2. Reset the flag on new message
 
-    setMessages(prev => [...prev, { role: 'assistant', content: '', type: null, isStreaming: true }]);
+  // Append a placeholder assistant message (empty content + isStreaming)
+  // so the UI shows the typing indicator instead of literal dots.
+  setMessages(prev => [...prev, { role: 'assistant', content: '', type: null, isStreaming: true }]);
 
     try {
-      await streamChatResponse({
-        userInput,
-        sessionId,
-        onMessage: (data) => {
-          switch (data.type) {
-            case 'status':
-              setThinkingSteps(prev => [...prev, `Status: ${data.message}`]);
-              break;
-            case 'tool_call':
-              const formattedInput = JSON.stringify(data.input, null, 2);
-              setThinkingSteps(prev => [...prev, `Tool Call: ${data.tool}\nInput:@@@${formattedInput}`]);
-              break;
-            case 'tool_output':
-              const outputString = typeof data.output === 'object'
-                ? JSON.stringify(data.output, null, 2)
-                : data.output;
-              setThinkingSteps(prev => [...prev, `Tool Output from ${data.tool}:@@@${outputString}`]);
-              break;
-            case 'data_result':
-              setThinkingSteps(prev => [...prev, 'Final Result: Formatting and sending data.']);
-              setMessages(prev => prev.map((msg, i) =>
-                i === prev.length - 1 ? { ...msg, content: data.data, type: 'data_result', isStreaming: false } : msg
-              ));
-              break;
-            case 'final_chunk':
-              // 3. New robust filtering logic
-              const isFirstChunk = messages[messages.length - 1]?.content === '';
+      // Debug: log what we're sending
+      console.log('Sending to API:', { message: userInput, context });
+      
+      // send the message with current context
+      const resp = await sendChatMessage({ message: userInput, context });
+      
+      // Debug: log what we received
+      console.log('Received from API:', resp);
 
-              if (isFirstChunk && data.content && data.content.trim().startsWith('```json')) {
-                isInternalResponse.current = true;
-              }
+      // update context from response
+      if (resp.context) setContext(resp.context);
 
-              if (isInternalResponse.current) {
-                const jsonContent = data.content.replace(/```json|```/g, '');
-                if (jsonContent.trim()) {
-                  setThinkingSteps(prev => {
-                      const lastStep = prev[prev.length - 1];
-                      if (lastStep && lastStep.startsWith('Internal Data:')) {
-                          return [...prev.slice(0, -1), lastStep + jsonContent];
-                      }
-                      return [...prev, `Internal Data:@@@${jsonContent}`];
-                  });
-                }
-                break;
-              }
-              
-              setMessages(prev => prev.map((msg, i) =>
-                i === prev.length - 1 ? { ...msg, content: msg.content + data.content, type: 'final_chunk', isStreaming: true } : msg
-              ));
-              break;
-          }
-        },
-        onDone: () => {
-          setIsLoading(false);
-          setMessages(prev => prev.map((msg, i) =>
-            i === prev.length - 1 ? { ...msg, isStreaming: false } : msg
-          ));
-        },
-        onError: (error) => {
-          console.error("Streaming error:", error);
-          const errorMessage = { role: 'assistant', content: 'Sorry, I encountered an error. Please try again.', type: 'error', isStreaming: false };
-          setMessages(prev => prev.map((msg, i) => i === prev.length - 1 ? errorMessage : msg));
-          setIsLoading(false);
-        },
-      });
+      // If agent returned HTML (search results) we will render it in assistant message
+      const assistantContent = resp.message || '';
+
+      setMessages(prev => prev.map((msg, i) =>
+        i === prev.length - 1 ? { ...msg, content: assistantContent, type: assistantContent.trim().startsWith('<') ? 'html' : 'text', isStreaming: false } : msg
+      ));
+
+      setIsLoading(false);
     } catch (error) {
-      console.error("Chat initiation error:", error);
+      console.error('Chat error:', error);
       setIsLoading(false);
       setMessages(prev => prev.map((msg, i) =>
-        i === prev.length - 1 ? { ...msg, content: 'Failed to connect to the assistant.', type: 'error', isStreaming: false } : msg
+        i === prev.length - 1 ? { role: 'assistant', content: 'Sorry, something went wrong. Please try again.', type: 'error', isStreaming: false } : msg
       ));
     }
   };
@@ -183,8 +168,17 @@ function App() {
                         <WarehouseCard key={i} warehouseString={wh} />
                       ))}
                     </div>
+                  ) : msg.type === 'html' ? (
+                    // Render HTML returned by the API (search results). We set as dangerouslySetInnerHTML
+                    <div className="prose max-w-none text-slate-100" dangerouslySetInnerHTML={{ __html: msg.content }} />
                   ) : (
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
+                    // Parse simple markdown like **bold** text
+                    <div className="whitespace-pre-wrap" dangerouslySetInnerHTML={{ 
+                      __html: msg.content
+                        .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+                        .replace(/\*(.*?)\*/g, '<em>$1</em>')
+                        .replace(/\n/g, '<br>')
+                    }} />
                   )}
                 </div>
               </div>

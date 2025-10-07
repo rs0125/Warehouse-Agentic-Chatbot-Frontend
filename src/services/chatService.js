@@ -1,34 +1,37 @@
-import { fetchEventSource } from '@microsoft/fetch-event-source';
+// Prefer env var, fallback to localhost:8000 which is the common dev API address.
+const BASE = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
 
-const API_URL = import.meta.env.VITE_API_BASE_URL + '/api/chat';
+const START_URL = BASE.replace(/\/$/, '') + '/start';
+const CHAT_URL = BASE.replace(/\/$/, '') + '/chat';
+const HEALTH_URL = BASE.replace(/\/$/, '') + '/health';
 
-export function streamChatResponse({ userInput, sessionId, onMessage, onError, onDone }) {
-  fetchEventSource(API_URL, {
+export async function healthCheck() {
+  const res = await fetch(HEALTH_URL);
+  if (!res.ok) throw new Error('Health check failed');
+  return res.json();
+}
+
+export async function startConversation() {
+  const res = await fetch(START_URL, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      user_input: userInput,
-      session_id: sessionId,
-    }),
-    
-    // This is called for each message from the stream
-    onmessage(event) {
-      const data = JSON.parse(event.data);
-      onMessage(data);
-    },
-
-    // This is called when the stream closes
-    onclose() {
-      onDone();
-    },
-
-    // This is called for any errors
-    onerror(err) {
-      onError(err);
-      // It's important to throw the error to stop the retrying behavior
-      throw err; 
-    },
+    headers: { 'Content-Type': 'application/json' },
   });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Start conversation failed: ${text}`);
+  }
+  return res.json();
+}
+
+export async function sendChatMessage({ message, context }) {
+  const res = await fetch(CHAT_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message, context }),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Chat request failed: ${text}`);
+  }
+  return res.json();
 }
